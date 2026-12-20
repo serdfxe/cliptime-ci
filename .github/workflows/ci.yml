@@ -17,8 +17,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
@@ -29,15 +29,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest --junitxml=report.xml --cov=app --cov-report=term-missing --cov-report=xml:coverage.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: reports
@@ -48,12 +48,13 @@ jobs:
 
   build-image:
     needs: [lint, test]
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ env.REV }}
           persist-credentials: false
@@ -71,8 +72,10 @@ jobs:
           docker push "$IMAGE:$REV"
 
   deploy-staging:
-    needs: build-image
-    if: github.ref == 'refs/heads/main'
+    needs: [build-image, lint, test]
+    if: >-
+      !cancelled() && needs.lint.result == 'success' && needs.test.result == 'success' && github.ref == 'refs/heads/main' &&
+      (needs.build-image.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: staging
     permissions:
@@ -83,13 +86,22 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker run --rm -d -p 127.0.0.1:8000:8000 "$IMAGE:$REV"
-          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8000/health | jq -e --arg sha "$REV" '.status=="ok" and .version==$sha'
+          docker run -d --name cliptime -p 127.0.0.1:8000:8000 "$IMAGE:$REV"
+          trap 'docker logs cliptime; docker rm -f cliptime' EXIT
+          for i in {1..15}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:8000/health -o health.json; then
+              break
+            fi
+            sleep 1
+          done
+          jq -e --arg sha "$REV" '.status=="ok" and .version==$sha' health.json
           curl -fsS 'http://127.0.0.1:8000/duration?seconds=3661' | jq -e '.timecode=="01:01:01"'
 
   release-production:
     needs: deploy-staging
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() && needs.deploy-staging.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     permissions:
